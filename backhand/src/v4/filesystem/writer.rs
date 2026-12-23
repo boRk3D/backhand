@@ -16,6 +16,7 @@ use crate::kinds::LE_V4_0;
 use crate::v4::compressor::{CompressionOptions, Compressor};
 use crate::v4::data::{Added, DataSize, DataWriter};
 use crate::v4::entry::Entry;
+use crate::v4::export::Export;
 use crate::v4::filesystem::node::SquashfsSymlink;
 use crate::v4::filesystem::node::{InnerNode, LazyFile, Nodes};
 use crate::v4::filesystem::normalize_squashfs_path;
@@ -975,6 +976,20 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
             self.write_lookup_table(&mut w, &data_writer.fragment_table, fragment::SIZE)?;
         superblock.frag_table = table_position;
         superblock.frag_count = count;
+
+        info!("Writing Export Lookup Table");
+        let export: Vec<Export> = inodes
+            .written
+            .iter()
+            .map(|inode| {
+                let (start, offset, _) =
+                    inode.ok_or(BackhandError::InternalState(err_text!("inode not written")))?;
+                Ok(Export { num: (u64::from(start) << 16) | u64::from(offset) })
+            })
+            .collect::<Result<_, BackhandError>>()?;
+        let (table_position, _) = self.write_lookup_table(&mut w, &export, Export::SIZE)?;
+        superblock.export_table = table_position;
+        superblock.flags |= Flags::NFSExportTableExists as u16;
 
         info!("Writing Id Lookup Table");
         let (table_position, count) = self.write_lookup_table(&mut w, &self.id_table, Id::SIZE)?;
