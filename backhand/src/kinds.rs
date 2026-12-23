@@ -156,6 +156,23 @@ impl Kind {
         }
     }
 
+    /// Whether data written with `other` can be read with this kind
+    ///
+    /// Custom compressors cannot be compared, so kinds with one must be clones of each other.
+    pub(crate) fn same_format(&self, other: &Self) -> bool {
+        let (a, b) = (&self.inner, &other.inner);
+        Arc::ptr_eq(a, b)
+            || (a.magic == b.magic
+                && a.type_endian == b.type_endian
+                && a.data_endian == b.data_endian
+                && a.version_major == b.version_major
+                && a.version_minor == b.version_minor
+                && matches!(
+                    (&a.compressor, &b.compressor),
+                    (VersionedCompressor::V4(_), VersionedCompressor::V4(_))
+                ))
+    }
+
     /// Decompress one block with this kind's compressor
     ///
     /// `max_out` is the largest size the block can decompress to. The LZMA
