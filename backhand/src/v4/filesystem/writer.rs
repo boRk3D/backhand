@@ -915,13 +915,14 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     /// position in `w`. New data comes after it, then new metadata, like `mksquashfs` does when it
     /// appends. The data of replaced files stays in the image, but nothing refers to it.
     ///
-    /// Fails if the block size or the compressor is not the one of `base`.
+    /// Fails if the kind, the block size or the compressor is not the one of `base`.
     pub fn write_appended<W: Write + Seek>(
         &mut self,
         w: W,
         base: &FilesystemReader<'_>,
     ) -> Result<(SuperBlock, u64), BackhandError> {
-        if base.block_size != self.block_size
+        if !base.kind.same_format(&self.kind)
+            || base.block_size != self.block_size
             || base.compressor != Some(self.fs_compressor.id.into())
             || base.compression_options != self.fs_compressor.options
         {
@@ -1467,6 +1468,17 @@ mod hardlink_tests {
         let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
         writer.set_block_size(fs.block_size * 2);
         assert!(writer.write_appended(Cursor::new(vec![]), &fs).is_err());
+
+        let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
+        for kind in [crate::kinds::BE_V4_0, crate::kinds::AVM_BE_V4_0] {
+            writer.set_kind(Kind::from_inner(kind));
+            assert!(writer.write_appended(Cursor::new(vec![]), &fs).is_err());
+        }
+        writer.set_kind(Kind::new_v4(&crate::v4::compressor::DefaultCompressor));
+        assert!(writer.write_appended(Cursor::new(vec![]), &fs).is_err());
+        // the same kind, but not the same instance
+        writer.set_kind(Kind::from_inner(LE_V4_0));
+        assert!(writer.write_appended(Cursor::new(vec![]), &fs).is_ok());
     }
 
     #[test]
