@@ -675,6 +675,7 @@ impl<'b> Squashfs<'b> {
             reader: Mutex::new(Box::new(self.file)),
             cache: RwLock::new(Cache::default()),
             no_duplicate_files: self.superblock.data_has_been_deduplicated(),
+            inode_table: self.superblock.inode_table,
         };
         Ok(filesystem)
     }

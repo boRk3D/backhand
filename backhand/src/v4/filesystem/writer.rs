@@ -19,6 +19,7 @@ use crate::v4::entry::Entry;
 use crate::v4::filesystem::node::SquashfsSymlink;
 use crate::v4::filesystem::node::{InnerNode, LazyFile, Nodes};
 use crate::v4::filesystem::normalize_squashfs_path;
+use crate::v4::filesystem::reader::NO_FRAGMENT;
 use crate::v4::fragment;
 use crate::v4::id::Id;
 use crate::v4::inode::InodeId;
@@ -29,7 +30,7 @@ use crate::v4::unix_string::OsStrExt;
 use crate::{
     DEFAULT_BLOCK_SIZE, DEFAULT_PAD_LEN, FilesystemReader, Flags, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
     Node, NodeHeader, SquashfsBlockDevice, SquashfsCharacterDevice, SquashfsDir,
-    SquashfsFileWriter,
+    SquashfsFileReader, SquashfsFileWriter,
 };
 
 /// Inodes of the image being written. Hard links share one inode.
@@ -589,6 +590,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         mut writer: W,
         data_writer: &mut DataWriter<'b>,
         inodes: &InodeTable,
+        base: Option<&FilesystemReader<'_>>,
     ) -> Result<(), BackhandError>
     where
         W: WriteSeek,
@@ -616,6 +618,26 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                     // the file descriptor lives only for this file, not for the whole write
                     let mut reader = lazy.open()?;
                     data_writer.add_bytes(&mut reader, &mut writer)?
+                }
+                SquashfsFileWriter::SquashfsFile(file)
+                    if base.is_some_and(|base| is_same_reader(base, file.system))
+                        && can_keep_data(file.file) =>
+                {
+                    // the data is already in the output, at the same position
+                    let file = file.file;
+                    let added = if file.block_sizes().is_empty() {
+                        Added::Fragment {
+                            frag_index: file.frag_index() as u32,
+                            block_offset: file.block_offset(),
+                        }
+                    } else {
+                        Added::Data {
+                            blocks_start: file.blocks_start(),
+                            block_sizes: file.block_sizes().to_vec(),
+                            sparse: file.sparse(),
+                        }
+                    };
+                    (file.file_len(), added)
                 }
                 SquashfsFileWriter::SquashfsFile(file) => {
                     // if the source file and the destination files are both
@@ -877,7 +899,37 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     ///
     /// # Returns
     /// (written populated [`SuperBlock`], total amount of bytes written including padding)
-    pub fn write<W: Write + Seek>(&mut self, mut w: W) -> Result<(SuperBlock, u64), BackhandError> {
+    pub fn write<W: Write + Seek>(&mut self, w: W) -> Result<(SuperBlock, u64), BackhandError> {
+        self.write_image(w, None)
+    }
+
+    /// Same as [`Self::write`], but keep the data of `base`, the image this was made from with
+    /// [`Self::from_fs_reader`]
+    ///
+    /// Everything between the superblock and the inode table of `base` is copied to the same
+    /// position in `w`. New data comes after it, then new metadata, like `mksquashfs` does when it
+    /// appends. The data of replaced files stays in the image, but nothing refers to it.
+    ///
+    /// Fails if the block size or the compressor is not the one of `base`.
+    pub fn write_appended<W: Write + Seek>(
+        &mut self,
+        w: W,
+        base: &FilesystemReader<'_>,
+    ) -> Result<(SuperBlock, u64), BackhandError> {
+        if base.block_size != self.block_size
+            || base.compressor != Some(self.fs_compressor.id.into())
+            || base.compression_options != self.fs_compressor.options
+        {
+            return Err(BackhandError::InvalidCompressionOption);
+        }
+        self.write_image(w, Some(base))
+    }
+
+    fn write_image<W: Write + Seek>(
+        &mut self,
+        mut w: W,
+        base: Option<&FilesystemReader<'_>>,
+    ) -> Result<(SuperBlock, u64), BackhandError> {
         let mut superblock = SuperBlock::new(self.fs_compressor.id, self.kind.clone());
 
         if self.no_duplicate_files {
@@ -896,7 +948,21 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         // Empty Squashfs Superblock
         w.write_all(&[0x00; SuperBlock::SIZE])?;
 
-        if self.emit_compression_options && self.fs_compressor.options.is_some() {
+        if let Some(base) = base {
+            // this includes the compression options
+            if base.compression_options.is_some() {
+                superblock.flags |= Flags::CompressorOptionsArePresent as u16;
+            }
+            let len = base
+                .inode_table
+                .checked_sub(SuperBlock::SIZE as u64)
+                .ok_or(BackhandError::CorruptedOrInvalidSquashfs)?;
+            let mut reader = base.reader.lock().map_err(|_| BackhandError::MutexPoisoned)?;
+            reader.seek(SeekFrom::Start(SuperBlock::SIZE as u64))?;
+            if std::io::copy(&mut (&mut *reader).take(len), &mut w)? != len {
+                return Err(BackhandError::CorruptedOrInvalidSquashfs);
+            }
+        } else if self.emit_compression_options && self.fs_compressor.options.is_some() {
             trace!("writing compression options");
             // Use the full CompressionAction trait which properly handles the compression options
             // Use a temporary superblock copy for compression_options call
@@ -917,6 +983,9 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
             self.block_size,
             self.no_duplicate_files,
         );
+        if let Some(fragments) = base.and_then(|base| base.fragments.as_ref()) {
+            data_writer.fragment_table.clone_from(fragments);
+        }
         let mut inode_writer = MetadataWriter::new(
             v4_compressor,
             self.fs_compressor,
@@ -934,10 +1003,19 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
         //trace!("TREE: {:#02x?}", &self.root);
         info!("Writing Data");
         let mut inodes = InodeTable::new(&self.root.nodes);
-        self.write_data(self.fs_compressor, self.block_size, &mut w, &mut data_writer, &inodes)?;
+        self.write_data(
+            self.fs_compressor,
+            self.block_size,
+            &mut w,
+            &mut data_writer,
+            &inodes,
+            base,
+        )?;
         info!("Writing Data Fragments");
         // Compress fragments and write
-        data_writer.finalize(&mut w)?;
+        if base.is_none() || !data_writer.fragment_bytes.is_empty() {
+            data_writer.finalize(&mut w)?;
+        }
 
         info!("Writing Other stuff");
         let inode_count =
@@ -1136,6 +1214,17 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
     }
 }
 
+fn is_same_reader(a: &FilesystemReader<'_>, b: &FilesystemReader<'_>) -> bool {
+    std::ptr::addr_eq(a, b)
+}
+
+/// [`Added`] has either blocks or a fragment. A file with both, or an empty file with a fragment
+/// from an older backhand version, must be written again.
+fn can_keep_data(file: &SquashfsFileReader) -> bool {
+    let has_fragment = file.frag_index() != NO_FRAGMENT;
+    file.file_len() != 0 && file.block_sizes().is_empty() == has_fragment
+}
+
 struct WriterWithOffset<W: WriteSeek> {
     w: W,
     offset: u64,
@@ -1317,6 +1406,48 @@ mod hardlink_tests {
                 assert!(f.iter().all(|f| f.3 == vec![7; size]));
             }
         }
+    }
+
+    #[test]
+    fn appending_keeps_the_data_of_the_base() {
+        for size in [SMALL, LARGE] {
+            let source = image(size);
+            let fs = FilesystemReader::from_reader(Cursor::new(&source)).unwrap();
+            let data_end = fs.inode_table as usize;
+            for new in [vec![9; SMALL], vec![9; LARGE], vec![]] {
+                let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
+                writer.replace_file("c", Cursor::new(new.clone())).unwrap();
+                writer.push_file(Cursor::new(b"e"), "e", NodeHeader::default()).unwrap();
+                let mut out = Cursor::new(vec![]);
+                writer.write_appended(&mut out, &fs).unwrap();
+                let out = out.into_inner();
+
+                let data = SuperBlock::SIZE..data_end;
+                assert!(out[data.clone()] == source[data]);
+                let old = vec![7; size];
+                let expected = [
+                    ("1", 2, &old),
+                    ("2", 2, &old),
+                    ("c", 1, &new),
+                    ("d", 1, &old),
+                    ("e", 1, &b"e".to_vec()),
+                ];
+                let files = files(&out);
+                assert_eq!(files.len(), expected.len());
+                for ((name, _, links, data), expected) in files.iter().zip(expected) {
+                    assert!((name.as_str(), *links, data) == expected, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn appending_needs_the_same_format() {
+        let source = image(SMALL);
+        let fs = FilesystemReader::from_reader(Cursor::new(&source)).unwrap();
+        let mut writer = FilesystemWriter::from_fs_reader(&fs).unwrap();
+        writer.set_block_size(fs.block_size * 2);
+        assert!(writer.write_appended(Cursor::new(vec![]), &fs).is_err());
     }
 
     #[test]

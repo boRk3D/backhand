@@ -12,7 +12,7 @@ use crate::v4::reader::BufReadSeek;
 use crate::{Node, Squashfs, SquashfsFileReader};
 
 /// A file's `frag_index` when it has no tail stored in a fragment block
-const NO_FRAGMENT: usize = 0xffffffff;
+pub(crate) const NO_FRAGMENT: usize = 0xffffffff;
 
 #[cfg(not(feature = "parallel"))]
 use crate::traits::block_reader_no_parallel as block_reader_impl;
@@ -108,6 +108,8 @@ pub struct FilesystemReader<'b> {
     pub(crate) cache: RwLock<Cache>,
     /// Superblock Flag to remove duplicate flags
     pub(crate) no_duplicate_files: bool,
+    /// Position of the inode table, which is where the file data ends
+    pub(crate) inode_table: u64,
 }
 
 impl<'b> FilesystemReader<'b> {
