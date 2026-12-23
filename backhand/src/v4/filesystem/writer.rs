@@ -840,7 +840,11 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
                 )
             })
             .collect::<Result<_, _>>()?;
-        let children_num = entries.len();
+        // like mksquashfs, only subdirectories add to the link count of a directory
+        let subdir_count = entries
+            .iter()
+            .filter(|entry| matches!(entry.t.into_base_type(), InodeId::BasicDirectory))
+            .count();
 
         // write dir
         let block_index = dir_writer.metadata_start;
@@ -860,7 +864,7 @@ impl<'a, 'b, 'c> FilesystemWriter<'a, 'b, 'c> {
             inodes.number(node_id).try_into().map_err(|e: std::num::TryFromIntError| {
                 BackhandError::NumericConversion(err_text!("directory node id: {}", e))
             })?,
-            children_num,
+            subdir_count,
             parent_node_id,
             inode_writer,
             total_size,
