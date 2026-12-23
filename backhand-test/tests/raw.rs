@@ -62,11 +62,11 @@ fn test_raw_00() {
 
     // The lzma-rust2 encoder writes 4 fewer bytes for each xz block than liblzma.
     #[cfg(feature = "xz")]
-    let (bytes_used, id_table, inode_table, dir_table, frag_table) =
-        (0x1f4, 0x1ec, 0xac, 0x13a, 0x1da);
+    let (bytes_used, id_table, inode_table, dir_table, frag_table, export_table) =
+        (0x23e, 0x236, 0xac, 0x13a, 0x1da, 0x224);
     #[cfg(feature = "xz-rust")]
-    let (bytes_used, id_table, inode_table, dir_table, frag_table) =
-        (0x1e8, 0x1e0, 0xa8, 0x132, 0x1ce);
+    let (bytes_used, id_table, inode_table, dir_table, frag_table, export_table) =
+        (0x232, 0x22a, 0xa8, 0x132, 0x1ce, 0x218);
 
     // 8KiB
     assert_eq!(bytes_written, 0x2000);
@@ -80,7 +80,8 @@ fn test_raw_00() {
             frag_count: 0x1,
             compressor: Compressor::Xz,
             block_log: 0x11,
-            flags: backhand::Flags::DataHasBeenDeduplicated as u16,
+            flags: backhand::Flags::DataHasBeenDeduplicated as u16
+                | backhand::Flags::NFSExportTableExists as u16,
             id_count: 0x2,
             version_major: 0x4,
             version_minor: 0x0,
@@ -91,7 +92,7 @@ fn test_raw_00() {
             inode_table,
             dir_table,
             frag_table,
-            export_table: 0xffffffffffffffff,
+            export_table,
         }
     );
 
